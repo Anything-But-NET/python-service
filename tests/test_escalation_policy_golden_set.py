@@ -23,6 +23,12 @@ KNOWN_LEXICAL_OVERLAP_FAILURES = {
     "GS-015",
 }
 
+DEFAULT_PROMPT = PromptVersion(
+    id=uuid.UUID("550e8400-e29b-41d4-a716-446655440000"),
+    prompt_text="system prompt",
+    metadata={"model": "offline-deterministic-simulator"},
+)
+
 REAL_CORPUS_MARKDOWN = """# Automated CI/CD Infrastructure Blueprint
 
 This document outlines the technical specification for the automated CI/CD pipeline powering the core backend service infrastructure. The pipeline utilizes Jenkins for execution, Docker for containerization, Amazon ECR for artifact storage, and Amazon EKS (Kubernetes) for runtime orchestration.
@@ -80,8 +86,6 @@ Managed Database Layer runs Amazon Aurora PostgreSQL (Private DB Subnet).
 - Ingress Control: AWS ALB Ingress | AWS Load Balancer Controller with ACM TLS Termination | Cross-zone load balancing with health checks
 """
 
-DOCUMENT_ACL_GROUPS = {"Engineering - Backend", "Engineering"}
-
 
 def _load_golden_set() -> dict:
     return json.loads(GOLDEN_SET_PATH.read_text(encoding="utf-8"))
@@ -108,16 +112,8 @@ def _build_parsed_chunks() -> list[dict[str, str]]:
     return chunks
 
 
-def _build_offline_grounded_service(parsed_chunks: list[dict[str, str]]) -> tuple[GroundedAnswerService, PromptVersion]:
-    prompt_version = PromptVersion(
-        id=uuid.UUID("550e8400-e29b-41d4-a716-446655440000"),
-        prompt_text="system prompt",
-        metadata={"model": "offline-deterministic-simulator"},
-    )
-
-    def _retrieve_top_chunks(query: str, allowed_groups: list[str]) -> list[dict]:
-        if not (set(allowed_groups) & DOCUMENT_ACL_GROUPS):
-            return []
+def _build_offline_grounded_service(parsed_chunks: list[dict[str, str]]) -> GroundedAnswerService:
+    def _retrieve_top_chunks(query: str) -> list[dict]:
         best = sorted(
             parsed_chunks,
             key=lambda ch: _token_support_ratio(query, ch["text"]),
@@ -137,7 +133,7 @@ def _build_offline_grounded_service(parsed_chunks: list[dict[str, str]]) -> tupl
 
     db = MagicMock()
     db.query_with_auto_merge = AsyncMock(
-        side_effect=lambda vector, allowed_groups, limit, threshold: _retrieve_top_chunks(str(vector), allowed_groups)
+        side_effect=lambda vector, allowed_groups, limit, threshold: _retrieve_top_chunks(str(vector))
     )
 
     vectorizer = MagicMock()
@@ -162,7 +158,7 @@ def _build_offline_grounded_service(parsed_chunks: list[dict[str, str]]) -> tupl
             )
 
         lines = [
-            ln.strip(" -*")
+            ln.strip(" -●*")
             for ln in best_passage["text"].splitlines()
             if ln.strip() and not ln.strip().startswith("#")
         ]
@@ -179,13 +175,7 @@ def _build_offline_grounded_service(parsed_chunks: list[dict[str, str]]) -> tupl
     llm = MagicMock()
     llm.generate_json = AsyncMock(side_effect=_grounded_llm_from_passages)
 
-    service = GroundedAnswerService(
-        db=db,
-        vectorizer=vectorizer,
-        llm=llm,
-        settings=Settings(),
-    )
-    return service, prompt_version
+    return GroundedAnswerService(db=db, vectorizer=vectorizer, llm=llm, settings=Settings())
 
 
 def test_golden_set_v1_contains_expected_routing_categories():
@@ -212,7 +202,7 @@ async def test_escalation_policy_routing_across_all_60_golden_set_cases():
     """
     dataset = _load_golden_set()
     parsed_chunks = _build_parsed_chunks()
-    service, prompt_version = _build_offline_grounded_service(parsed_chunks)
+    service = _build_offline_grounded_service(parsed_chunks)
 
     outcomes_by_case: dict[str, RagGenerationStatus] = {}
     false_positive_unanswerable: set[str] = set()
@@ -225,7 +215,7 @@ async def test_escalation_policy_routing_across_all_60_golden_set_cases():
             query=case["query"],
             user_permissions=case["user_permissions"],
         )
-        resp = await service.generate(req, prompt_override=prompt_version)
+        resp = await service.generate(req, prompt_override=DEFAULT_PROMPT)
         outcomes_by_case[case["case_id"]] = resp.status
 
         if case["expected_outcome"] == "ANSWER_EXPECTED":
@@ -243,20 +233,18 @@ async def test_escalation_policy_routing_across_all_60_golden_set_cases():
                 assert resp.citations == []
                 abstained_unanswerable.add(case["case_id"])
 
-    # All 40 answerable cases route to ANSWER_GENERATED
     assert len(answered_expected) == 40
-    # 14/20 unanswerable cases safely abstain; 6/20 are the documented SCRUM-66 lexical-overlap failures
     assert len(abstained_unanswerable) == 14
     assert false_positive_unanswerable == KNOWN_LEXICAL_OVERLAP_FAILURES
 
-    # Documented policy gap: RAG does not distinguish off-topic Reject (GS-001) vs Escalate (GS-011)
+    # Documented Defect #2: RAG does not distinguish off-topic Reject (GS-001) vs Escalate (GS-011)
     assert outcomes_by_case["GS-001"] == RagGenerationStatus.EMPTY_RETRIEVAL
     assert outcomes_by_case["GS-011"] == RagGenerationStatus.EMPTY_RETRIEVAL
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("case_id", "retrieval_score", "llm_payload", "expected_status", "expected_confidence"),
+    ("case_id", "retrieval_score", "llm_raw_response", "expected_status", "expected_confidence"),
     [
         # LC-001: Retrieved passage below rag_min_relevance_score (0.60) -> LOW_CONFIDENCE before LLM call
         ("LC-001", 0.54, None, RagGenerationStatus.LOW_CONFIDENCE, None),
@@ -264,7 +252,7 @@ async def test_escalation_policy_routing_across_all_60_golden_set_cases():
         (
                 "LC-002",
                 0.78,
-                {"answer": "", "confidence_score": 0.2, "insufficient_evidence": True, "cited_chunk_ids": []},
+                json.dumps({"answer": "", "confidence_score": 0.2, "insufficient_evidence": True, "cited_chunk_ids": []}),
                 RagGenerationStatus.LOW_CONFIDENCE,
                 None,
         ),
@@ -272,12 +260,14 @@ async def test_escalation_policy_routing_across_all_60_golden_set_cases():
         (
                 "LC-003",
                 0.85,
-                {
-                    "answer": "Staging might use separate Helm values.",
-                    "confidence_score": 0.59,
-                    "insufficient_evidence": False,
-                    "cited_chunk_ids": ["123e4567-e89b-12d3-a456-426614174000"],
-                },
+                json.dumps(
+                    {
+                        "answer": "Staging might use separate Helm values.",
+                        "confidence_score": 0.59,
+                        "insufficient_evidence": False,
+                        "cited_chunk_ids": ["123e4567-e89b-12d3-a456-426614174000"],
+                    }
+                ),
                 RagGenerationStatus.LOW_CONFIDENCE,
                 0.59,
         ),
@@ -285,12 +275,14 @@ async def test_escalation_policy_routing_across_all_60_golden_set_cases():
         (
                 "LC-004",
                 0.88,
-                {
-                    "answer": "Pipeline deploys to GCP Cloud Run.",
-                    "confidence_score": 0.92,
-                    "insufficient_evidence": False,
-                    "cited_chunk_ids": ["999e4567-e89b-12d3-a456-426614174999"],
-                },
+                json.dumps(
+                    {
+                        "answer": "Pipeline deploys to GCP Cloud Run.",
+                        "confidence_score": 0.92,
+                        "insufficient_evidence": False,
+                        "cited_chunk_ids": ["999e4567-e89b-12d3-a456-426614174999"],
+                    }
+                ),
                 RagGenerationStatus.LOW_CONFIDENCE,
                 None,
         ),
@@ -298,32 +290,60 @@ async def test_escalation_policy_routing_across_all_60_golden_set_cases():
         (
                 "LC-005",
                 0.60,
-                {
-                    "answer": "Docker is used for containerization.",
-                    "confidence_score": 0.60,
-                    "insufficient_evidence": False,
-                    "cited_chunk_ids": ["123e4567-e89b-12d3-a456-426614174000"],
-                },
+                json.dumps(
+                    {
+                        "answer": "Docker is used for containerization.",
+                        "confidence_score": 0.60,
+                        "insufficient_evidence": False,
+                        "cited_chunk_ids": ["123e4567-e89b-12d3-a456-426614174000"],
+                    }
+                ),
                 RagGenerationStatus.ANSWER_GENERATED,
                 0.60,
+        ),
+        # LC-006: Malformed/non-JSON LLM response -> LOW_CONFIDENCE
+        ("LC-006", 0.85, "not-valid-json{{", RagGenerationStatus.LOW_CONFIDENCE, None),
+        # LC-007: Blank answer despite insufficient_evidence=False -> LOW_CONFIDENCE
+        (
+                "LC-007",
+                0.85,
+                json.dumps(
+                    {
+                        "answer": "   ",
+                        "confidence_score": 0.90,
+                        "insufficient_evidence": False,
+                        "cited_chunk_ids": ["123e4567-e89b-12d3-a456-426614174000"],
+                    }
+                ),
+                RagGenerationStatus.LOW_CONFIDENCE,
+                None,
+        ),
+        # LC-008: Empty cited_chunk_ids despite non-empty answer -> LOW_CONFIDENCE
+        (
+                "LC-008",
+                0.85,
+                json.dumps(
+                    {
+                        "answer": "Docker is used for containerization.",
+                        "confidence_score": 0.90,
+                        "insufficient_evidence": False,
+                        "cited_chunk_ids": [],
+                    }
+                ),
+                RagGenerationStatus.LOW_CONFIDENCE,
+                None,
         ),
     ],
 )
 async def test_escalation_policy_low_confidence_and_threshold_boundaries(
         case_id: str,
         retrieval_score: float,
-        llm_payload: dict | None,
+        llm_raw_response: str | None,
         expected_status: RagGenerationStatus,
         expected_confidence: float | None,
 ):
-    """SCRUM-79 supplemental cases: verifies LOW_CONFIDENCE abstention triggers and 0.60 threshold boundary."""
+    """SCRUM-79 supplemental cases: verifies all LOW_CONFIDENCE abstention branches and 0.60 threshold boundary."""
     chunk_id = "123e4567-e89b-12d3-a456-426614174000"
-    prompt_version = PromptVersion(
-        id=uuid.UUID("550e8400-e29b-41d4-a716-446655440000"),
-        prompt_text="system prompt",
-        metadata={"model": "offline-deterministic-simulator"},
-    )
-
     db = MagicMock()
     db.query_with_auto_merge = AsyncMock(
         return_value=[
@@ -338,7 +358,7 @@ async def test_escalation_policy_low_confidence_and_threshold_boundaries(
     vectorizer = MagicMock()
     vectorizer.vectorize_query = MagicMock(return_value=[0.1] * 1024)
     llm = MagicMock()
-    llm.generate_json = AsyncMock(return_value=json.dumps(llm_payload) if llm_payload is not None else "{}")
+    llm.generate_json = AsyncMock(return_value=llm_raw_response if llm_raw_response is not None else "{}")
 
     service = GroundedAnswerService(db=db, vectorizer=vectorizer, llm=llm, settings=Settings())
     req = RagGenerationRequest(
@@ -347,14 +367,14 @@ async def test_escalation_policy_low_confidence_and_threshold_boundaries(
         user_permissions={"allowed_groups": ["Engineering - Backend"]},
     )
 
-    resp = await service.generate(req, prompt_override=prompt_version)
+    resp = await service.generate(req, prompt_override=DEFAULT_PROMPT)
 
     assert resp.status == expected_status
     if expected_status == RagGenerationStatus.LOW_CONFIDENCE:
         assert resp.answer is None
         assert resp.citations == []
         assert resp.confidence_score == expected_confidence
-        if llm_payload is None:
+        if llm_raw_response is None:
             llm.generate_json.assert_not_awaited()
     else:
         assert resp.answer is not None
@@ -378,21 +398,33 @@ async def test_escalation_policy_low_confidence_and_threshold_boundaries(
         ),
     ],
 )
-async def test_escalation_policy_acl_denied_routes_to_empty_retrieval(
+async def test_escalation_policy_acl_denied_propagates_groups_and_routes_to_empty_retrieval(
         case_id: str,
         query: str,
         allowed_groups: list[str],
 ):
-    """SCRUM-79 supplemental cases: users without document ACL access must get EMPTY_RETRIEVAL with zero citations."""
-    parsed_chunks = _build_parsed_chunks()
-    service, prompt_version = _build_offline_grounded_service(parsed_chunks)
+    """SCRUM-79 supplemental cases: verifies GroundedAnswerService propagates caller allowed_groups
+    to RagDbService.query_with_auto_merge and safely returns EMPTY_RETRIEVAL without invoking the LLM
+    when ACL filtering yields zero rows.
+    """
+    db = MagicMock()
+    db.query_with_auto_merge = AsyncMock(return_value=[])
+    vectorizer = MagicMock()
+    vectorizer.vectorize_query = MagicMock(return_value=[0.1] * 1024)
+    llm = MagicMock()
+    llm.generate_json = AsyncMock()
 
+    service = GroundedAnswerService(db=db, vectorizer=vectorizer, llm=llm, settings=Settings())
     req = RagGenerationRequest(
         query_id=f"scrum79-{case_id}",
         query=query,
         user_permissions={"allowed_groups": allowed_groups},
     )
-    resp = await service.generate(req, prompt_override=prompt_version)
+    resp = await service.generate(req, prompt_override=DEFAULT_PROMPT)
+
+    db.query_with_auto_merge.assert_awaited_once()
+    assert db.query_with_auto_merge.await_args.kwargs["allowed_groups"] == allowed_groups
+    llm.generate_json.assert_not_awaited()
 
     assert resp.status == RagGenerationStatus.EMPTY_RETRIEVAL
     assert resp.answer is None
