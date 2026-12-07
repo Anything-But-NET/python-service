@@ -88,6 +88,18 @@ class QueryRewriterService:
             )
             queries = self._parse_queries(raw_response)
             latency_ms = int((time.perf_counter() - start) * 1000)
+            if not queries:
+                logger.info(
+                    "Query rewriter returned empty queries for query_id=%s latency_ms=%d; falling back to raw query",
+                    query_id,
+                    latency_ms,
+                )
+                return RewriteResult(
+                    queries=[raw_query],
+                    used_fallback=True,
+                    latency_ms=latency_ms,
+                    error="empty_rewrite",
+                )
             logger.info(
                 "Query rewritten for query_id=%s latency_ms=%d count=%d queries=%s",
                 query_id,
@@ -117,8 +129,13 @@ class QueryRewriterService:
             )
 
     def _build_messages(self, query: str) -> list[dict[str, str]]:
-        # Neutralize closing tag inside untrusted user text so it cannot break tag boundaries.
-        safe_query = query.replace("</user_query>", "<\\/user_query>")
+        # Neutralize closing tag (any casing or inner whitespace) so untrusted input cannot break tag boundaries.
+        safe_query = re.sub(
+            r"</\s*user_query\s*>",
+            r"<\/user_query>",
+            query,
+            flags=re.IGNORECASE,
+        )
         return [
             {
                 "role": "system",
@@ -165,8 +182,5 @@ class QueryRewriterService:
             cleaned.append(normalized)
             if len(cleaned) >= self.max_queries:
                 break
-
-        if not cleaned:
-            raise ValueError("Rewriter returned no usable search queries")
 
         return cleaned

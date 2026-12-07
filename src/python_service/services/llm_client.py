@@ -37,12 +37,22 @@ class OpenAICompatibleClient:
         timeout_seconds: float | None = None,
         max_tokens: int | None = None,
     ) -> None:
-        resolved_base_url = (base_url if base_url and base_url.strip() else settings.llm_base_url)
-        resolved_api_key = (
-            api_key
-            if api_key is not None and api_key.strip()
-            else settings.llm_api_key.get_secret_value()
-        )
+        resolved_base_url = (
+            base_url.strip()
+            if base_url and base_url.strip()
+            else settings.llm_base_url
+        ).rstrip("/")
+        primary_base_url = settings.llm_base_url.rstrip("/")
+        same_base_url = resolved_base_url == primary_base_url
+
+        if api_key is not None and api_key.strip():
+            resolved_api_key = api_key.strip()
+        elif same_base_url:
+            resolved_api_key = settings.llm_api_key.get_secret_value()
+        else:
+            # Never forward the primary LLM_API_KEY to a different base_url.
+            resolved_api_key = ""
+
         resolved_model = (model if model and model.strip() else settings.llm_model)
         resolved_timeout = (
             timeout_seconds if timeout_seconds is not None else settings.llm_timeout_seconds
@@ -51,7 +61,7 @@ class OpenAICompatibleClient:
             max_tokens if max_tokens is not None else settings.llm_max_tokens
         )
 
-        self.base_url = resolved_base_url.rstrip("/")
+        self.base_url = resolved_base_url
         self.api_key = resolved_api_key
         self.model = resolved_model
         self.max_tokens = resolved_max_tokens

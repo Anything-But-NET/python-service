@@ -463,7 +463,10 @@ class RagDbService:
         threshold: float = 0.5,
         *,
         query_vectors: Sequence[np.ndarray | list[float]] | None = None,
+        per_query_best_scores: Sequence[float] | None = None,
     ) -> list[tuple[VectorNode, float]]:
+        if allowed_groups is None:
+            raise ValueError("allowed_groups is required for auto_merge_points")
         if query_vectors:
             q_vecs = [_to_vector_list(v) for v in query_vectors]
         elif query_vector is not None:
@@ -471,7 +474,10 @@ class RagDbService:
         else:
             raise ValueError("Either query_vector or query_vectors must be provided")
 
-        resolved_groups = list(allowed_groups or [])
+        if per_query_best_scores is not None and len(per_query_best_scores) != len(q_vecs):
+            raise ValueError("per_query_best_scores length must match query_vectors length")
+
+        resolved_groups = list(allowed_groups)
 
         current_points: dict[uuid.UUID, VectorNode] = {}
         nodes_cache: dict[uuid.UUID, VectorNode] = {}
@@ -524,13 +530,20 @@ class RagDbService:
 
             best_child_score = max(scores.get(cid, 0.0) for cid in children_ids)
 
-            parent_score = max(
+            parent_scores = [
                 float(np.dot(qv, parent_point.embedding)) for qv in q_vecs
-            )
+            ]
+            parent_score = max(parent_scores)
 
             has_quorum = (len(children_ids) / total_children) > threshold
-            is_competitive_with_top = (global_best_score - parent_score) <= SHARP_CHILD_SCORE_DIFF
-            parent_is_better = (parent_score > best_child_score) and is_competitive_with_top
+            if per_query_best_scores is not None:
+                parent_is_better = any(
+                    (ps > best_child_score) and ((top_s - ps) <= SHARP_CHILD_SCORE_DIFF)
+                    for ps, top_s in zip(parent_scores, per_query_best_scores)
+                )
+            else:
+                is_competitive_with_top = (global_best_score - parent_score) <= SHARP_CHILD_SCORE_DIFF
+                parent_is_better = (parent_score > best_child_score) and is_competitive_with_top
             child_is_much_sharper = (best_child_score - parent_score) > SHARP_CHILD_SCORE_DIFF
 
             if (has_quorum and not child_is_much_sharper) or parent_is_better:
@@ -640,6 +653,11 @@ class RagDbService:
             )
         )
 
+        per_query_best_scores = [
+            max((score for _, score in points_list), default=0.0)
+            for points_list in per_query_points
+        ]
+
         best_by_id: dict[uuid.UUID, tuple[VectorNode, float]] = {}
         for points_list in per_query_points:
             for point, score in points_list:
@@ -657,6 +675,7 @@ class RagDbService:
             allowed_groups=allowed_groups,
             threshold=threshold,
             query_vectors=vectors,
+            per_query_best_scores=per_query_best_scores,
         )
         return self._format_merged_results(merged_points)
 
