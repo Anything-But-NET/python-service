@@ -30,14 +30,34 @@ class OpenAICompatibleClient:
         settings: Settings,
         client: httpx.AsyncClient | None = None,
         health_cache_ttl_seconds: float = 60.0,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+        max_tokens: int | None = None,
     ) -> None:
-        self.base_url = settings.llm_base_url.rstrip("/")
-        self.api_key = settings.llm_api_key.get_secret_value()
-        self.model = settings.llm_model
-        self.max_tokens = settings.llm_max_tokens
+        resolved_base_url = (base_url if base_url and base_url.strip() else settings.llm_base_url)
+        resolved_api_key = (
+            api_key
+            if api_key is not None and api_key.strip()
+            else settings.llm_api_key.get_secret_value()
+        )
+        resolved_model = (model if model and model.strip() else settings.llm_model)
+        resolved_timeout = (
+            timeout_seconds if timeout_seconds is not None else settings.llm_timeout_seconds
+        )
+        resolved_max_tokens = (
+            max_tokens if max_tokens is not None else settings.llm_max_tokens
+        )
+
+        self.base_url = resolved_base_url.rstrip("/")
+        self.api_key = resolved_api_key
+        self.model = resolved_model
+        self.max_tokens = resolved_max_tokens
         self._owns_client = client is None
         self.client = client or httpx.AsyncClient(
-            timeout=httpx.Timeout(settings.llm_timeout_seconds),
+            timeout=httpx.Timeout(resolved_timeout),
         )
         self._health_cache_ttl_seconds = health_cache_ttl_seconds
         self._cached_remote_health: tuple[float, bool] | None = None

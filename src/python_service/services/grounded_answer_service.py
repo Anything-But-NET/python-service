@@ -25,6 +25,7 @@ from python_service.config import Settings
 from python_service.db.service import RagDbService
 from python_service.models.domain import PromptVersion
 from python_service.services.llm_client import OpenAICompatibleClient
+from python_service.services.query_rewriter_service import QueryRewriterService
 
 if TYPE_CHECKING:
     from python_service.services.transform_service import VectorizationService
@@ -81,11 +82,13 @@ class GroundedAnswerService:
         vectorizer: VectorizationService,
         llm: OpenAICompatibleClient,
         settings: Settings,
+        rewriter: QueryRewriterService | None = None,
     ) -> None:
         self.db = db
         self.vectorizer = vectorizer
         self.llm = llm
         self.settings = settings
+        self.rewriter = rewriter
         # State for TTL cache
         self._CACHE_TTL = 300.0
         self._cached_prompt_id: uuid.UUID | None = None
@@ -148,10 +151,22 @@ class GroundedAnswerService:
         query_id = request.query_id
         allowed_groups = request.user_permissions.allowed_groups
 
+        if self.rewriter is not None:
+            rewrite_result = await self.rewriter.rewrite(request.query, query_id=query_id)
+            search_queries = rewrite_result.queries or [request.query]
+            rewritten_queries: list[str] | None = search_queries
+        else:
+            search_queries = [request.query]
+            rewritten_queries = None
+
         try:
-            query_vector = await asyncio.to_thread(
-                self.vectorizer.vectorize_query,
-                request.query,
+            query_vectors = list(
+                await asyncio.gather(
+                    *(
+                        asyncio.to_thread(self.vectorizer.vectorize_query, q)
+                        for q in search_queries
+                    )
+                )
             )
         except grpc.RpcError as exc:
             logger.exception("Vectorizer gRPC failed for query_id=%s", query_id)
@@ -175,12 +190,21 @@ class GroundedAnswerService:
             ) from exc
 
         try:
-            results = await self.db.query_with_auto_merge(
-                vector=query_vector,
-                allowed_groups=allowed_groups,
-                limit=self.settings.rag_retrieval_limit,
-                threshold=self.settings.rag_auto_merge_threshold,
-            )
+            if len(query_vectors) == 1:
+                results = await self.db.query_with_auto_merge(
+                    vector=query_vectors[0],
+                    allowed_groups=allowed_groups,
+                    limit=self.settings.rag_retrieval_limit,
+                    threshold=self.settings.rag_auto_merge_threshold,
+                )
+            else:
+                per_query_limit = max(1, min(self.settings.rag_retrieval_limit, 5))
+                results = await self.db.query_multi_with_auto_merge(
+                    vectors=query_vectors,
+                    allowed_groups=allowed_groups,
+                    limit_per_query=per_query_limit,
+                    threshold=self.settings.rag_auto_merge_threshold,
+                )
         except Exception as exc:
             logger.exception("Vector database query failed for query_id=%s", query_id)
             raise GenerationServiceError(
@@ -196,7 +220,11 @@ class GroundedAnswerService:
                 if not results
                 else RagGenerationStatus.LOW_CONFIDENCE
             )
-            return self._empty_response(query_id, status), []
+            return self._empty_response(
+                query_id,
+                status,
+                rewritten_queries=rewritten_queries,
+            ), []
 
         if prompt_override is not None:
             active_prompt_id = prompt_override.id
@@ -223,10 +251,20 @@ class GroundedAnswerService:
             generated = self._parse_generation(raw_response)
         except (json.JSONDecodeError, TypeError, ValueError, KeyError):
             logger.warning("LLM returned an invalid grounded response for query_id=%s", query_id)
-            return self._empty_response(query_id, RagGenerationStatus.LOW_CONFIDENCE, active_prompt_id), passages
+            return self._empty_response(
+                query_id,
+                RagGenerationStatus.LOW_CONFIDENCE,
+                active_prompt_id,
+                rewritten_queries=rewritten_queries,
+            ), passages
 
         if generated["insufficient_evidence"]:
-            return self._empty_response(query_id, RagGenerationStatus.LOW_CONFIDENCE, active_prompt_id), passages
+            return self._empty_response(
+                query_id,
+                RagGenerationStatus.LOW_CONFIDENCE,
+                active_prompt_id,
+                rewritten_queries=rewritten_queries,
+            ), passages
 
         answer = generated["answer"].strip()
         cited_ids = generated["cited_chunk_ids"]
@@ -235,7 +273,12 @@ class GroundedAnswerService:
         # Reject the entire answer if the model cites even one source it did not receive.
         has_unknown_citation = any(chunk_id not in passage_by_id for chunk_id in cited_ids)
         if not answer or not cited_ids or has_unknown_citation:
-            return self._empty_response(query_id, RagGenerationStatus.LOW_CONFIDENCE, active_prompt_id), passages
+            return self._empty_response(
+                query_id,
+                RagGenerationStatus.LOW_CONFIDENCE,
+                active_prompt_id,
+                rewritten_queries=rewritten_queries,
+            ), passages
 
         citations = [
             RagCitation(
@@ -254,6 +297,7 @@ class GroundedAnswerService:
                 RagGenerationStatus.LOW_CONFIDENCE,
                 active_prompt_id,
                 confidence_score=confidence,
+                rewritten_queries=rewritten_queries,
             ), passages
 
         return (
@@ -264,6 +308,7 @@ class GroundedAnswerService:
                 confidence_score=confidence,
                 prompt_version_id=active_prompt_id,
                 citations=citations,
+                rewritten_queries=rewritten_queries,
             ),
             passages,
         )
@@ -412,6 +457,7 @@ class GroundedAnswerService:
         status: RagGenerationStatus,
         prompt_version_id: uuid.UUID | None = None,
         confidence_score: float | None = None,
+        rewritten_queries: list[str] | None = None,
     ) -> RagGenerationResponse:
         return RagGenerationResponse(
             query_id=query_id,
@@ -420,4 +466,5 @@ class GroundedAnswerService:
             confidence_score=confidence_score,
             prompt_version_id=prompt_version_id,
             citations=[],
+            rewritten_queries=rewritten_queries,
         )
