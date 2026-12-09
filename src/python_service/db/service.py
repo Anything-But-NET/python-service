@@ -1,11 +1,14 @@
+import asyncio
+import json
 import logging
 import uuid
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 
 import numpy as np
-from sqlalchemy import delete, func, select, text, desc
+from sqlalchemy import delete, desc, func, select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -18,17 +21,17 @@ from python_service.config import get_settings
 from python_service.db.entities import (
     Base,
     Chunks,
+    EvaluationRunEntity,
+    PromptVersionEntity,
     RagDocument,
     VectorNode,
     vector_chunk_association,
 )
-from python_service.models.domain import VectorizedSegmentNode
-import json
-from sqlalchemy.dialects.postgresql import insert
-from python_service.db.entities import PromptVersionEntity
-from python_service.models.domain import PromptVersion
-from python_service.db.entities import EvaluationRunEntity
-from python_service.models.domain import EvaluationRun
+from python_service.models.domain import (
+    EvaluationRun,
+    PromptVersion,
+    VectorizedSegmentNode,
+)
 
 SHARP_CHILD_SCORE_DIFF = 0.06
 DEFAULT_SCORE_DECAY = 0.001
@@ -455,11 +458,26 @@ class RagDbService:
     async def auto_merge_points(
         self,
         points: Iterable[tuple[VectorNode, float] | VectorNode],
-        query_vector: np.ndarray | list[float],
-        allowed_groups: list[str],
+        query_vector: np.ndarray | list[float] | None = None,
+        allowed_groups: list[str] | None = None,
         threshold: float = 0.5,
+        *,
+        query_vectors: Sequence[np.ndarray | list[float]] | None = None,
+        per_query_best_scores: Sequence[float] | None = None,
     ) -> list[tuple[VectorNode, float]]:
-        q_vec = _to_vector_list(query_vector)
+        if allowed_groups is None:
+            raise ValueError("allowed_groups is required for auto_merge_points")
+        if query_vectors:
+            q_vecs = [_to_vector_list(v) for v in query_vectors]
+        elif query_vector is not None:
+            q_vecs = [_to_vector_list(query_vector)]
+        else:
+            raise ValueError("Either query_vector or query_vectors must be provided")
+
+        if per_query_best_scores is not None and len(per_query_best_scores) != len(q_vecs):
+            raise ValueError("per_query_best_scores length must match query_vectors length")
+
+        resolved_groups = list(allowed_groups)
 
         current_points: dict[uuid.UUID, VectorNode] = {}
         nodes_cache: dict[uuid.UUID, VectorNode] = {}
@@ -467,7 +485,6 @@ class RagDbService:
         queue: deque[uuid.UUID] = deque()
         in_queue: set[uuid.UUID] = set()
         scores: dict[uuid.UUID, float] = {}
-        leaf_scores: dict[uuid.UUID, float] = {}
 
         for idx, item in enumerate(points):
             if isinstance(item, tuple):
@@ -477,10 +494,11 @@ class RagDbService:
                 initial_score = float(1.0 - idx * DEFAULT_SCORE_DECAY)
 
             pid = point.id
+            if pid in scores and scores[pid] >= initial_score:
+                continue
             current_points[pid] = point
             nodes_cache[pid] = point
             scores[pid] = initial_score
-            leaf_scores[pid] = initial_score
 
             if point.parent_id is not None:
                 active_children[point.parent_id].add(pid)
@@ -500,7 +518,7 @@ class RagDbService:
 
             parent_point = nodes_cache.get(parent_id) or await self.get_point(
                 parent_id,
-                allowed_groups,
+                resolved_groups,
             )
             if parent_point is None:
                 continue
@@ -511,26 +529,32 @@ class RagDbService:
                 continue
 
             best_child_score = max(scores.get(cid, 0.0) for cid in children_ids)
-            best_raw_leaf_score = max(leaf_scores.get(cid, 0.0) for cid in children_ids)
 
-            parent_score = float(np.dot(q_vec, parent_point.embedding))
+            parent_scores = [
+                float(np.dot(qv, parent_point.embedding)) for qv in q_vecs
+            ]
+            parent_score = max(parent_scores)
 
             has_quorum = (len(children_ids) / total_children) > threshold
-            is_competitive_with_top = (global_best_score - parent_score) <= SHARP_CHILD_SCORE_DIFF
-            parent_is_better = (parent_score > best_child_score) and is_competitive_with_top
+            if per_query_best_scores is not None:
+                parent_is_better = any(
+                    (ps > best_child_score) and ((top_s - ps) <= SHARP_CHILD_SCORE_DIFF)
+                    for ps, top_s in zip(parent_scores, per_query_best_scores)
+                )
+            else:
+                is_competitive_with_top = (global_best_score - parent_score) <= SHARP_CHILD_SCORE_DIFF
+                parent_is_better = (parent_score > best_child_score) and is_competitive_with_top
             child_is_much_sharper = (best_child_score - parent_score) > SHARP_CHILD_SCORE_DIFF
 
             if (has_quorum and not child_is_much_sharper) or parent_is_better:
                 for cid in children_ids:
                     current_points.pop(cid, None)
                     scores.pop(cid, None)
-                    leaf_scores.pop(cid, None)
 
                 del active_children[parent_id]
 
                 current_points[parent_id] = parent_point
                 scores[parent_id] = max(best_child_score, parent_score)
-                leaf_scores[parent_id] = best_raw_leaf_score
 
                 grandpa_id = parent_point.parent_id
                 if grandpa_id is not None:
@@ -556,6 +580,29 @@ class RagDbService:
 
         return [(current_points[pid], scores[pid]) for pid in final_ids]
 
+    @staticmethod
+    def _format_merged_results(
+        merged_points: list[tuple[VectorNode, float]],
+    ) -> list[dict]:
+        results: list[dict] = []
+        for point, score in merged_points:
+            # Every vector node belongs to exactly one document (FK on
+            # vector_nodes.document_id), so provenance is unambiguous.
+            chunk_texts = [chunk.text for chunk in point.chunks]
+
+            results.append({
+                "point_id": str(point.id),
+                "parent_id": str(point.parent_id) if point.parent_id else None,
+                "score": score,
+                "children_count": point.children_count,
+                "chunk_ids": [str(chunk.id) for chunk in point.chunks],
+                "chunks": chunk_texts,
+                "document_id": point.document_id,
+                "text": "\n".join(chunk_texts),
+            })
+
+        return results
+
     async def query_with_auto_merge(
         self,
         vector: np.ndarray | list[float],
@@ -575,25 +622,62 @@ class RagDbService:
             allowed_groups=allowed_groups,
             threshold=threshold,
         )
+        return self._format_merged_results(merged_points)
 
-        results: list[dict] = []
-        for point, score in merged_points:
-            # Every vector node belongs to exactly one document (FK on
-            # vector_nodes.document_id), so provenance is unambiguous.
-            chunk_texts = [chunk.text for chunk in point.chunks]
+    async def query_multi_with_auto_merge(
+        self,
+        vectors: Sequence[np.ndarray | list[float]],
+        allowed_groups: list[str],
+        limit_per_query: int = 20,
+        threshold: float = 0.5,
+    ) -> list[dict]:
+        if not vectors:
+            return []
+        if len(vectors) == 1:
+            return await self.query_with_auto_merge(
+                vector=vectors[0],
+                allowed_groups=allowed_groups,
+                limit=limit_per_query,
+                threshold=threshold,
+            )
 
-            results.append({
-                "point_id": str(point.id),
-                "parent_id": str(point.parent_id) if point.parent_id else None,
-                "score": score,
-                "children_count": point.children_count,
-                "chunk_ids": [str(chunk.id) for chunk in point.chunks],
-                "chunks": chunk_texts,
-                "document_id": point.document_id,
-                "text": "\n".join(chunk_texts),
-            })
+        per_query_points = await asyncio.gather(
+            *(
+                self.search_points(
+                    vec,
+                    allowed_groups=allowed_groups,
+                    limit=limit_per_query,
+                    only_leaves=True,
+                )
+                for vec in vectors
+            )
+        )
 
-        return results
+        per_query_best_scores = [
+            max((score for _, score in points_list), default=0.0)
+            for points_list in per_query_points
+        ]
+
+        best_by_id: dict[uuid.UUID, tuple[VectorNode, float]] = {}
+        for points_list in per_query_points:
+            for point, score in points_list:
+                existing = best_by_id.get(point.id)
+                if existing is None or score > existing[1]:
+                    best_by_id[point.id] = (point, score)
+
+        combined_points = sorted(
+            best_by_id.values(),
+            key=lambda item: item[1],
+            reverse=True,
+        )
+        merged_points = await self.auto_merge_points(
+            combined_points,
+            allowed_groups=allowed_groups,
+            threshold=threshold,
+            query_vectors=vectors,
+            per_query_best_scores=per_query_best_scores,
+        )
+        return self._format_merged_results(merged_points)
 
     async def delete_document(self, document_id: str) -> None:
         async with self.session_factory() as session:

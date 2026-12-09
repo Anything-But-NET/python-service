@@ -86,6 +86,40 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("LLM_HEALTH_VERIFY_REMOTE"),
     )
 
+    # Query rewriter / decomposition settings (falls back to main LLM settings when unset)
+    rag_query_rewrite_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("RAG_QUERY_REWRITE_ENABLED"),
+    )
+    rag_query_rewrite_max_queries: int = Field(
+        default=3,
+        ge=1,
+        le=5,
+        validation_alias=AliasChoices("RAG_QUERY_REWRITE_MAX_QUERIES"),
+    )
+    rewriter_llm_base_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("REWRITER_LLM_BASE_URL"),
+    )
+    rewriter_llm_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("REWRITER_LLM_API_KEY"),
+    )
+    rewriter_llm_model: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("REWRITER_LLM_MODEL"),
+    )
+    rewriter_llm_timeout_seconds: float = Field(
+        default=3.5,
+        gt=0.0,
+        validation_alias=AliasChoices("REWRITER_LLM_TIMEOUT_SECONDS"),
+    )
+    rewriter_llm_max_tokens: int = Field(
+        default=256,
+        ge=1,
+        validation_alias=AliasChoices("REWRITER_LLM_MAX_TOKENS"),
+    )
+
     # Grounded answer retrieval and evidence thresholds
     rag_retrieval_limit: int = Field(
         default=8,

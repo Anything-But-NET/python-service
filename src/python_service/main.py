@@ -16,6 +16,7 @@ from python_service.services.evaluation_service import EvaluationService
 from python_service.services.grounded_answer_service import GroundedAnswerService
 from python_service.services.llm_client import OpenAICompatibleClient
 from python_service.services.parse_service import MarkdownParserService
+from python_service.services.query_rewriter_service import QueryRewriterService
 from python_service.services.transform_service import VectorizationService
 
 logging.basicConfig(
@@ -38,18 +39,37 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await db_service.init_schema()
 
     llm_client = OpenAICompatibleClient(settings)
+    rewriter_llm_client = OpenAICompatibleClient(
+        settings,
+        base_url=settings.rewriter_llm_base_url,
+        api_key=(
+            settings.rewriter_llm_api_key.get_secret_value()
+            if settings.rewriter_llm_api_key is not None
+            else None
+        ),
+        model=settings.rewriter_llm_model,
+        timeout_seconds=settings.rewriter_llm_timeout_seconds,
+        max_tokens=settings.rewriter_llm_max_tokens,
+    )
+    query_rewriter_service = QueryRewriterService(
+        llm=rewriter_llm_client,
+        settings=settings,
+    )
     auth_client = CoreAuthClient(settings)
     app.state.settings = settings
     app.state.parser_service = parser_service
     app.state.vectorizer_service = vectorizer_service
     app.state.db_service = db_service
     app.state.llm_client = llm_client
+    app.state.rewriter_llm_client = rewriter_llm_client
+    app.state.query_rewriter_service = query_rewriter_service
     app.state.auth_client = auth_client
     app.state.grounded_answer_service = GroundedAnswerService(
         db=db_service,
         vectorizer=vectorizer_service,
         llm=llm_client,
         settings=settings,
+        rewriter=query_rewriter_service,
     )
     app.state.evaluation_service = EvaluationService(
         db=db_service,
@@ -87,6 +107,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             with suppress(asyncio.CancelledError):
                 await kafka_task
         await auth_client.aclose()
+        await rewriter_llm_client.aclose()
         await llm_client.aclose()
         vectorizer_service.close()
         await db_service.close()

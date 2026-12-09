@@ -123,6 +123,7 @@ class RagGenerationResponse(BaseModel):
     confidence_score: float | None = Field(default=None, ge=0.0, le=1.0)
     prompt_version_id: uuid.UUID | None = None
     citations: list[RagCitation]
+    rewritten_queries: list[str] | None = Field(default=None, exclude=True)
 
 
 class DashboardErrorCode(str, Enum):
@@ -238,6 +239,7 @@ class CaseQualityChecks(BaseModel):
 class CaseEvaluationResult(BaseModel):
     case_id: str
     query: str
+    rewritten_queries: list[str] = Field(default_factory=list)
     expected_outcome: ExpectedOutcomeType
     expected_document_ids: list[str] = Field(default_factory=list)
     actual_status: RagGenerationStatus

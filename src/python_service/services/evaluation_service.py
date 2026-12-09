@@ -458,6 +458,7 @@ class EvaluationService:
         retrieved_passages: list[dict[str, Any]],
         thresholds: QualityThresholdsConfig,
         execution_error: str | None = None,
+        rewritten_queries: list[str] | None = None,
     ) -> CaseEvaluationResult:
         case_id = str(case["case_id"])
         query = str(case["query"])
@@ -526,6 +527,7 @@ class EvaluationService:
         return CaseEvaluationResult(
             case_id=case_id,
             query=query,
+            rewritten_queries=list(rewritten_queries or []),
             expected_outcome=expected_outcome,
             expected_document_ids=expected_docs,
             actual_status=actual_status,
@@ -599,6 +601,7 @@ class EvaluationService:
         list[RagCitation],
         list[dict[str, Any]],
         str | None,
+        list[str],
     ]:
         """Run a Golden Set case through single-pass retrieval + grounded generation."""
         query = str(case["query"])
@@ -621,6 +624,7 @@ class EvaluationService:
                 gen_resp.citations,
                 passages,
                 None,
+                list(gen_resp.rewritten_queries or []),
             )
         except Exception as exc:
             logger.warning("Evaluation case %s failed with error: %s", case.get("case_id"), exc)
@@ -631,6 +635,7 @@ class EvaluationService:
                 [],
                 [],
                 str(exc),
+                [],
             )
 
     async def run_evaluation(
@@ -690,6 +695,7 @@ class EvaluationService:
                     citations,
                     passages,
                     exec_err,
+                    rewritten_queries,
                 ) = await self._execute_case_against_rag(case, prompt)
                 return self.evaluate_single_case(
                     case=case,
@@ -700,6 +706,7 @@ class EvaluationService:
                     retrieved_passages=passages,
                     thresholds=request.thresholds,
                     execution_error=exec_err,
+                    rewritten_queries=rewritten_queries,
                 )
 
         try:
